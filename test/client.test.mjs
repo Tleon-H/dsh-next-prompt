@@ -623,7 +623,6 @@ console.log('\n候选生成与展示')
 
 console.log('\n幽灵浮层对齐：fixed containing block（DSH >= 0.2.2 的 seat）')
 {
-  // 祖先链上没有 containing-block 提示时维持旧行为：视口坐标，直接落在输入框矩形上。
   const env = setup()
   const props = {
     sessionId: 'session-cb',
@@ -638,8 +637,7 @@ console.log('\n幽灵浮层对齐：fixed containing block（DSH >= 0.2.2 的 se
   check('无 transform 祖先时用视口坐标（左）', ghostEl?.style.left === '10px', String(ghostEl?.style.left))
   check('无 transform 祖先时用视口坐标（上）', ghostEl?.style.top === '20px', String(ghostEl?.style.top))
 
-  // 模拟 DSH >= 0.2.2：composer seat（卡片的父节点）带 will-change: transform，
-  // 成为 fixed 的 containing block。输入框矩形仍是视口坐标，必须减去 seat 的原点。
+  // 模拟 DSH >= 0.2.2：composer seat 带 will-change: transform，成为 fixed 的 containing block
   const env2 = setup()
   const seat = makeElement('div')
   seat.getBoundingClientRect = () => ({ left: 100, top: 340, width: 700, height: 200, right: 800, bottom: 540 })
@@ -658,14 +656,12 @@ console.log('\n幽灵浮层对齐：fixed containing block（DSH >= 0.2.2 的 se
   check('transform 祖先存在时减去其原点（左）', ghostEl2?.style.left === '-90px', String(ghostEl2?.style.left))
   check('transform 祖先存在时减去其原点（上）', ghostEl2?.style.top === '-320px', String(ghostEl2?.style.top))
 
-  // containing block 是该祖先的 padding box：原点还要加上左边框/上边框宽度。
   seat.__computed = { willChange: 'transform', borderLeftWidth: '3px', borderTopWidth: '5px' }
-  ghostEl2.__dshNextPromptOrigin = undefined // 强制重扫（真实场景＝重新挂载浮层）
+  ghostEl2.__dshNextPromptOrigin = undefined // 清空缓存强制重扫
   env2.dispatchResize()
   check('边框宽度计入原点（左）', ghostEl2?.style.left === '-93px', String(ghostEl2?.style.left))
   check('边框宽度计入原点（上）', ghostEl2?.style.top === '-325px', String(ghostEl2?.style.top))
 
-  // 滚动重对齐复用缓存的 containing block：不得新增 getComputedStyle 调用。
   const beforeScroll = env2.computedStyleCalls()
   env2.dispatchScroll()
   check('滚动时不重扫 containing block', env2.computedStyleCalls() === beforeScroll, `${beforeScroll} → ${env2.computedStyleCalls()}`)
