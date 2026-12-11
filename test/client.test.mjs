@@ -270,7 +270,7 @@ function setup(options = {}) {
   const frames = []
   let computedStyleCalls = 0
   const windowStub = {
-    getComputedStyle: () => (computedStyleCalls += 1, {
+    getComputedStyle: (element) => (computedStyleCalls += 1, ({
       fontFamily: 'sans-serif',
       fontSize: '14px',
       fontWeight: '400',
@@ -290,7 +290,8 @@ function setup(options = {}) {
       borderBottomWidth: '0px',
       borderLeftWidth: '0px',
       boxSizing: 'border-box',
-    }),
+      ...(element?.__computed ?? {}),
+    })),
     requestAnimationFrame: (callback) => {
       if (options.manualFrames !== true) { callback(); return 1 }
       frames.push(callback)
@@ -618,6 +619,52 @@ console.log('\n候选生成与展示')
   check('幽灵文本内容是候选提示词', node?.children?.[0] === '请继续，并说明判断依据', JSON.stringify(node?.children))
   check('幽灵文本对无障碍隐藏', node?.props?.['aria-hidden'] === 'true')
   check('幽灵文本带定位标记', node?.props?.['data-dsh-next-prompt'] === 'ghost')
+}
+
+console.log('\n幽灵浮层对齐：fixed containing block（DSH >= 0.2.2 的 seat）')
+{
+  const env = setup()
+  const props = {
+    sessionId: 'session-cb',
+    input: { draft: '', phase: 'idle' },
+    inputActions: { setDraft: () => {}, captureInsertion: () => ({}), insertText: () => true },
+    session: { sessionId: 'session-cb', running: false, turnEnds: [{ endSeq: 1 }] },
+  }
+  env.ghost.render(props)
+  await settle()
+  let tree = env.ghost.render(props)
+  const ghostEl = env.findGhostNode(tree)?.props?.ref?.current
+  check('无 transform 祖先时用视口坐标（左）', ghostEl?.style.left === '10px', String(ghostEl?.style.left))
+  check('无 transform 祖先时用视口坐标（上）', ghostEl?.style.top === '20px', String(ghostEl?.style.top))
+
+  // 模拟 DSH >= 0.2.2：composer seat 带 will-change: transform，成为 fixed 的 containing block
+  const env2 = setup()
+  const seat = makeElement('div')
+  seat.getBoundingClientRect = () => ({ left: 100, top: 340, width: 700, height: 200, right: 800, bottom: 540 })
+  seat.__computed = { willChange: 'transform' }
+  seat.appendChild(env2.card)
+  const props2 = {
+    sessionId: 'session-cb2',
+    input: { draft: '', phase: 'idle' },
+    inputActions: { setDraft: () => {}, captureInsertion: () => ({}), insertText: () => true },
+    session: { sessionId: 'session-cb2', running: false, turnEnds: [{ endSeq: 1 }] },
+  }
+  env2.ghost.render(props2)
+  await settle()
+  const tree2 = env2.ghost.render(props2)
+  const ghostEl2 = env2.findGhostNode(tree2)?.props?.ref?.current
+  check('transform 祖先存在时减去其原点（左）', ghostEl2?.style.left === '-90px', String(ghostEl2?.style.left))
+  check('transform 祖先存在时减去其原点（上）', ghostEl2?.style.top === '-320px', String(ghostEl2?.style.top))
+
+  seat.__computed = { willChange: 'transform', borderLeftWidth: '3px', borderTopWidth: '5px' }
+  ghostEl2.__dshNextPromptOrigin = undefined // 清空缓存强制重扫
+  env2.dispatchResize()
+  check('边框宽度计入原点（左）', ghostEl2?.style.left === '-93px', String(ghostEl2?.style.left))
+  check('边框宽度计入原点（上）', ghostEl2?.style.top === '-325px', String(ghostEl2?.style.top))
+
+  const beforeScroll = env2.computedStyleCalls()
+  env2.dispatchScroll()
+  check('滚动时不重扫 containing block', env2.computedStyleCalls() === beforeScroll, `${beforeScroll} → ${env2.computedStyleCalls()}`)
 }
 
 console.log('\n通过 ctx.get 取 slots（与 dsh-prompt-for-me 一致）')
