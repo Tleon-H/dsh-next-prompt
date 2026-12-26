@@ -888,14 +888,18 @@ console.log('\n宿主共享设置与停用期间的旧请求')
   env.ghost.render(props)
   await settle()
   check('重新启用后正常显示', env.findGhostNode(env.ghost.flush()) !== null)
-  let release
-  env.setFetchPlan(() => new Promise((resolve) => { release = resolve }))
+  const pending = []
+  env.setFetchPlan(() => new Promise((resolve) => pending.push(resolve)))
   env.dispatchKey('ArrowUp')
   check('停用时撤下灰字并释放按键', env.findGhostNode(change(false)) === null && env.keydownCount() === 0)
   change(true)
-  release({ json: async () => ({ ok: true, text: '旧请求' }) })
+  env.dispatchKey('ArrowUp')
+  check('重新启用后可立即发起新请求', pending.length === 2)
+  pending[1]?.({ json: async () => ({ ok: true, text: '新请求' }) })
   await settle()
-  check('重新启用不恢复停用前的待回填请求', writes.length === 0 && env.keydownCount() === 1)
+  pending[0]({ json: async () => ({ ok: true, text: '旧请求' }) })
+  await settle()
+  check('重新启用只回填新请求', writes.length === 1 && writes[0] === '新请求' && env.keydownCount() === 1)
   env.ghost.unmount()
   check('卸载只注销自己的订阅', listeners.size === 0)
 }
@@ -1170,6 +1174,22 @@ console.log('\n按 ↑ 回填上一次发送的内容')
   await settle()
   check('等待期间切换会话则不写入', switching.drafted.length === 0, JSON.stringify(switching.drafted))
 
+  // A → B → A 后旧请求比新请求先完成，旧 finally 不能释放新的等待标记。
+  const pendingRecall = []
+  const back = make({ fetchPlan: () => new Promise((resolve) => pendingRecall.push(resolve)) })
+  back.env.dispatchKey('ArrowUp')
+  back.env.ghost.render({ ...back.props, sessionId: 'other', session: { sessionId: 'other', running: false } })
+  back.env.ghost.render(back.props)
+  back.env.dispatchKey('ArrowUp')
+  check('切回会话立即可再翻历史', pendingRecall.length === 2)
+  pendingRecall[0]({ json: async () => ({ ok: true, text: '旧请求' }) })
+  await settle()
+  back.env.dispatchKey('ArrowUp')
+  check('旧请求完成后新请求仍防连按', pendingRecall.length === 2 && back.drafted.length === 0)
+  pendingRecall[1]?.({ json: async () => ({ ok: true, text: '新请求' }) })
+  await settle()
+  check('切回会话只回填新操作的结果', back.drafted.length === 1 && back.drafted[0] === '新请求')
+
   // 同一会话有两个实例，其中处理按键的那个切到别的会话：
   // 会话状态仍被另一个实例占用，必须靠会话 id 判断，不能写进新会话。
   let releaseShared
@@ -1273,7 +1293,8 @@ console.log('\n按 ↑ 回填上一次发送的内容')
   sent[0] = '第三句'
 
   // 官方 Lexical 以段落存放行，根 textContent 没有换行，draft 仍有。
-  const paragraphs = setup({ editable: true, primeTurn: false, fetchPlan: routed('甲\n乙') })
+  const lines = ['  甲', '乙  ']
+  const paragraphs = setup({ editable: true, primeTurn: false, fetchPlan: routed(lines.join('\n')) })
   const drafts = []
   const state = { draftRev: 0, draft: '', phase: 'plain' }
   const paragraphProps = {
@@ -1286,28 +1307,47 @@ console.log('\n按 ↑ 回填上一次发送的内容')
   paragraphs.ghost.render(paragraphProps)
   paragraphs.dispatchKey('ArrowUp')
   await settle()
-  paragraphs.input.textContent = '甲乙'
-  for (const text of ['甲', '乙']) paragraphs.input.appendChild(makeElement('p')).textContent = text
+  paragraphs.input.textContent = lines.join('')
+  const [first, last] = lines.map((textContent) => {
+    const block = paragraphs.input.appendChild(makeElement('p'))
+    block.textContent = textContent
+    return { nodeType: 3, textContent, parentNode: block }
+  })
+  paragraphs.input.childNodes = paragraphs.input.children
   paragraphs.ghost.render(paragraphProps)
-  let caret = 1
+  let caret = { startContainer: first, startOffset: 2 }
   paragraphs.windowStub.getSelection = () => ({
-    rangeCount: 1, isCollapsed: true, getRangeAt: () => ({ startContainer: paragraphs.input, startOffset: caret }),
+    rangeCount: 1, isCollapsed: true, getRangeAt: () => caret,
   })
   paragraphs.documentStub.createRange = () => {
+    // DOM Range 按文本节点拼接，段间没有额外换行。
     let text = ''
+    let root
     return {
-      selectNodeContents() {},
-      setEnd(node, end) { text = node.textContent.slice(0, end) },
-      setStart(node, start) { text = node.textContent.slice(start) },
+      selectNodeContents(node) { root = node },
+      setEnd(node, end) {
+        if (node === paragraphs.input) text = lines.slice(0, end).join('')
+        else text = (root === paragraphs.input && node === last ? first.textContent : '') + node.textContent.slice(0, end)
+      },
+      setStart(node, start) {
+        if (node === paragraphs.input) text = lines.slice(start).join('')
+        else text = node.textContent.slice(start) + (root === paragraphs.input && node === first ? last.textContent : '')
+      },
       toString: () => text,
     }
   }
+  check('首行缩进之后 ↑ 不翻历史', !paragraphs.dispatchKey('ArrowUp').defaultPrevented)
+  caret = { startContainer: last, startOffset: 0 }
   check('段落中间保留光标移动', !paragraphs.dispatchKey('ArrowUp').defaultPrevented && !paragraphs.dispatchKey('ArrowDown').defaultPrevented)
-  caret = 0
+  caret = { startContainer: paragraphs.input, startOffset: 1 }
+  check('根节点两段之间不按首尾处理', !paragraphs.dispatchKey('ArrowUp').defaultPrevented && !paragraphs.dispatchKey('ArrowDown').defaultPrevented)
+  caret = { startContainer: first, startOffset: 0 }
   paragraphs.setFetchPlan(async () => ({ json: async () => ({ code: 'END_OF_HISTORY' }) }))
   check('段首允许向上翻阅', paragraphs.dispatchKey('ArrowUp').defaultPrevented)
   await settle()
-  caret = 2
+  caret = { startContainer: last, startOffset: 1 }
+  check('末行尾空格之前 ↓ 不清空草稿', !paragraphs.dispatchKey('ArrowDown').defaultPrevented && drafts.length === 1)
+  caret = { startContainer: last, startOffset: last.textContent.length }
   check('段尾可回到空草稿', paragraphs.dispatchKey('ArrowDown').defaultPrevented && drafts.at(-1) === '')
 
   const same = make({ input: { draftRev: 1 } })
