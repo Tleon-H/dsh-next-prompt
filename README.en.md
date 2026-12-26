@@ -18,7 +18,16 @@ Both only fill the input box. **Nothing is ever sent automatically.**
 
 > This plugin was called `dsh-prompt-prefill` before 0.5.0. If you installed the old one, run `dsh plugin --profile desktop remove dsh-prompt-prefill` first, then install as below.
 
-Tested on DSH desktop **0.2.1-rc.3**, **0.2.1-rc.2** and **0.2.0-rc.2** (other versions are untested).
+## Official composer compatibility
+
+For 0.6.2 we checked the composer, keyboard, session and settings interfaces in these official npm packages. Desktop builds and third-party themes may differ.
+
+| DSH package | Suggestions | ↑ / ↓ history |
+| --- | --- | --- |
+| 0.3.0-rc.5, 0.4.0-rc.1 | DSH decides when to display the suggestion in its placeholder slot. | DSH browses the loaded history with the caret at the end and no selection. |
+| 0.2.2-rc.5 | The plugin aligns its overlay with the input box. | The plugin reads sent messages from this session. For multiple lines, move the caret to the start (↑) or end (↓). |
+
+Earlier plugin versions were tested on DSH desktop 0.2.1-rc.3, 0.2.1-rc.2 and 0.2.0-rc.2. Use the Node.js version required by your DSH package.
 
 ## Install
 
@@ -47,13 +56,13 @@ Open this plugin on DSH's Plugins page and click its next-prompt row to edit the
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `enabled` | `true` | Master switch |
+| `enabled` | `true` | Turning this off stops new suggestions and plugin history lookups. DSH’s own history navigation remains available. |
 | `provider` / `model` | `''` | Pin a model for generating suggestions; both must be set. Empty means follow the current session |
 | `timeoutMs` | `20000` | Timeout per generation (ms) |
 | `maxRecentTurns` | `3` | Number of recent messages sent to the model |
 | `persistSuggestions` | `true` | Save each session's latest suggestion to `~/.dsh/plugin-data/dsh-next-prompt/suggestions.json` so it survives a restart; turn off to keep it in memory only |
 
-See the comments in `cordis.patch.yml` for the rest.
+With shared DSH settings, switching the plugin off hides suggestions and releases keyboard shortcuts. Without shared settings, press `Esc` to dismiss an existing suggestion. See the comments in `cordis.patch.yml` for the other options.
 
 The plugin reuses the models and API keys you already configured in DSH and needs no credentials of its own. If your chat model is slow or always reasons, or you use a plugin that switches models automatically, pin a fast non-reasoning model, for example:
 
@@ -66,8 +75,8 @@ Only the text of the last few messages is sent to the model. Common key and toke
 
 ## Notes
 
-- The gray text is an overlay aligned with the input box; very long suggestions may be cut off visually, but accepting still inserts the full text.
-- Once you edit a recalled message, `↑` / `↓` move the cursor again; in a multi-line message the caret has to reach the start (`↑`) or end (`↓`) before it moves on. Pressing `↓` on the newest message clears the input box.
+- Long suggestions may be clipped. Accepting one inserts the full text. The plugin skips acceptance if the suggestion is hidden, the draft has attachments, a submission is in progress or the completion menu is open.
+- Once you edit a recalled message, `↑` / `↓` move the cursor again. Pressing `↓` on the newest message clears the input box.
 - Text only; image attachments are not restored.
 - Do not install alongside other plugins that also intercept `Tab` / `→` / `↑` / `↓` (see [similar plugins](docs/similar-plugins.md)).
 

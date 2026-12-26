@@ -36,6 +36,9 @@ const source = readFileSync(join(here, '..', 'lib', 'client.js'), 'utf8')
 function matches(element, selector) {
   if (selector === '[data-composer-card]') return element.dataset.composerCard === true
   if (selector === '[data-composer-input]') return element.dataset.composerInput === true
+  if (selector === '[data-dsh-next-prompt="placeholder"]') return element.dataset.dshNextPrompt === 'placeholder'
+  if (selector === '[data-conversation-session]') return element.getAttribute?.('data-conversation-session') != null
+  if (selector === '[data-trigger-menu]') return element.dataset.triggerMenu === true
   if (selector === 'textarea') return element.tagName === 'TEXTAREA'
   if (selector.startsWith('style[')) return element.tagName === 'STYLE'
   return false
@@ -255,6 +258,7 @@ function setup(options = {}) {
     styleTags.push(stale)
   }
   const keydownListeners = new Set()
+  let keydownCapture
   const resizeListeners = new Set()
   const scrollListeners = new Set()
 
@@ -306,8 +310,11 @@ function setup(options = {}) {
       return frames.length
     },
     cancelAnimationFrame: () => {},
-    addEventListener(type, handler) {
-      if (type === 'keydown') keydownListeners.add(handler)
+    addEventListener(type, handler, capture = false) {
+      if (type === 'keydown') {
+        keydownCapture = capture
+        keydownListeners.add(handler)
+      }
       if (type === 'resize') resizeListeners.add(handler)
       if (type === 'scroll') scrollListeners.add(handler)
     },
@@ -387,16 +394,26 @@ function setup(options = {}) {
   const injectedSlots = []
   const warnings = []
   const ctx = {
+    get(name) { return name === 'configForms' ? options.configForms : undefined },
     logger: { warn: (message) => warnings.push(message) },
     slots: {
+      spec(slot) {
+        if (slot === 'conversation.input.placeholder' && options.placeholder) {
+          return { kind: 'chain', scope: 'session', inline: true }
+        }
+      },
       inject(slot, callback) {
         injectedSlots.push(slot)
         callback()
         return () => {}
       },
       register(registration, component) {
-        registrations.push({ registration, component })
-        return () => {}
+        const entry = { registration, component }
+        registrations.push(entry)
+        return () => {
+          const index = registrations.indexOf(entry)
+          if (index !== -1) registrations.splice(index, 1)
+        }
       },
     },
   }
@@ -529,6 +546,7 @@ function setup(options = {}) {
       return event
     },
     keydownCount: () => keydownListeners.size,
+    keydownCapture: () => keydownCapture,
     /** 派发一次滚动 / 窗口尺寸变化。 */
     dispatchScroll() { for (const handler of [...scrollListeners]) handler() },
     dispatchObservedResize() { onResizeObserved() },
@@ -713,6 +731,173 @@ console.log('\n通过 ctx.get 取 slots（与 dsh-prompt-for-me 一致）')
     },
   })
   check('只有 ctx.get 时也能注册浮层', injected[0] === 'conversation.input.overlay', JSON.stringify(injected))
+}
+
+console.log('\n官方 placeholder chain 与编辑器按键')
+{
+  let lateComposition = false
+  let guards = 0
+  const env = setup({ placeholder: true, editable: true, primitives: {
+    SettingsForm() {},
+    SettingsValueField() {},
+    observeComposition() {
+      guards++
+      return { guards: () => lateComposition, dispose() { guards-- } }
+    },
+  } })
+  const inserted = []
+  let revision = 2
+  let accept = true
+  const input = { draft: '', draftRev: 2, attachmentIds: [], phase: 'plain' }
+  const props = {
+    sessionId: 'active',
+    useSession: (select) => select({ sessionId: 'active', running: false, removed: false }),
+    useInput: (select) => select(input),
+    inputActions: {
+      captureInsertion: () => ({ start: 0, end: 0, draftRev: revision }),
+      insertText(text, span) {
+        if (!accept || span.draftRev !== revision) return false
+        inserted.push(text)
+        return true
+      },
+      setDraft() { inserted.push('整段替换') },
+    },
+  }
+  const entries = () => env.registrations.filter((e) => e.registration.name === 'conversation.input.placeholder')
+  env.ghost.render(props)
+  check('没有建议时保留默认提示', entries().length === 0)
+  await settle()
+  const tree = env.ghost.flush()
+  check('宿主负责占位提示，不叠加浮层或隐藏宿主节点',
+    env.findGhostNode(tree) === null && env.input.getAttribute('data-dsh-next-prompt') === null)
+  check('键盘在冒泡阶段处理', env.keydownCapture() === false)
+  check('收到建议后注册一项', entries().length === 1)
+  const [{ registration, component }] = entries()
+  check('其他会话不占用占位提示', registration.select({ sessionId: 'other' }) === null)
+  const matched = registration.select({ sessionId: 'active' })
+  const rendered = component({ sessionId: 'active', matched })
+  check('行内展示本会话建议', rendered.type === 'span' && rendered.children[0] === '请继续，并说明判断依据')
+  check('宿主没有选中这条提示时不采纳', !env.dispatchKey('Tab').defaultPrevented && !env.dispatchKey('ArrowRight').defaultPrevented)
+  env.dispatchKey('Escape')
+  check('未展示时 Esc 不删除建议', !env.cacheCalls.some((call) => call.method === 'dismiss'))
+
+  const holder = makeElement('div')
+  holder.matches = (selector) => selector === '[data-composer-placeholder]'
+  env.card.appendChild(holder)
+  env.input.nextElementSibling = holder
+  const marker = holder.appendChild(makeElement('span'))
+  marker.dataset.dshNextPrompt = rendered.props['data-dsh-next-prompt']
+  marker.dataset.sessionId = rendered.props['data-session-id']
+  marker.textContent = rendered.children[0]
+  const before = env.fetchCalls.length
+  check('原生历史键包括边界都让给宿主', !env.dispatchKey('ArrowUp').defaultPrevented
+    && !env.dispatchKey('ArrowDown').defaultPrevented && env.fetchCalls.length === before)
+  marker.checkVisibility = () => false
+  env.dispatchKey('Tab')
+  marker.checkVisibility = () => true
+  marker.dataset.sessionId = 'other'
+  env.dispatchKey('Tab')
+  marker.dataset.sessionId = 'active'
+  env.card.setAttribute('data-composer-session', 'other')
+  env.dispatchKey('ArrowRight')
+  env.card.removeAttribute('data-composer-session')
+  env.card.setAttribute('data-conversation-session', 'other')
+  env.dispatchKey('Tab')
+  env.card.removeAttribute('data-conversation-session')
+  env.input.isContentEditable = false
+  env.input.setAttribute('contenteditable', 'false')
+  env.dispatchKey('Tab')
+  env.input.isContentEditable = true
+  env.input.setAttribute('contenteditable', 'true')
+  env.input.setAttribute('aria-disabled', 'true')
+  env.dispatchKey('ArrowRight')
+  env.input.removeAttribute('aria-disabled')
+  env.input.textContent = ' '
+  env.dispatchKey('ArrowRight')
+  env.input.textContent = ''
+  const menu = env.card.appendChild(makeElement('div'))
+  menu.dataset.triggerMenu = true
+  env.dispatchKey('Tab')
+  menu.dataset.triggerMenu = false
+  lateComposition = true
+  env.dispatchKey('ArrowRight')
+  lateComposition = false
+  env.dispatchKey('Tab', { target: env.card })
+  env.dispatchKey('Tab', { defaultPrevented: true })
+  env.dispatchKey('Tab', { keyCode: 229 })
+  env.dispatchKey('Escape', { isComposing: true })
+  env.dispatchKey('Escape', { defaultPrevented: true })
+  env.input.setAttribute('data-composer-composing', '')
+  env.dispatchKey('Escape')
+  env.input.removeAttribute('data-composer-composing')
+  check('隐藏、错会话、焦点外事件、空格、菜单和组字期间不写草稿或删除建议',
+    inserted.length === 0 && !env.cacheCalls.some((call) => call.method === 'dismiss'))
+  revision++
+  env.dispatchKey('Tab')
+  revision--
+  accept = false
+  env.dispatchKey('ArrowRight')
+  env.dispatchKey('Tab')
+  check('版本不同或插入失败时不用 setDraft 覆盖', inserted.length === 0)
+  accept = true
+  check('Tab 按版本插入可见的建议', env.dispatchKey('Tab').defaultPrevented
+    && inserted.length === 1 && inserted[0] === marker.textContent)
+  for (const change of [{ draft: '草稿' }, { phase: 'sending' }, { attachmentIds: ['image'] }]) {
+    env.ghost.render({ ...props, useInput: (select) => select({ ...input, ...change }) })
+    check('已有草稿、提交中或有附件时撤下占位提示', entries().length === 0 && !env.dispatchKey('Tab').defaultPrevented)
+    env.ghost.render(props)
+  }
+  env.ghost.replayEffects()
+  check('重复挂载只有一项', entries().length === 1)
+  check('清空后 → 仍可采纳', env.dispatchKey('ArrowRight').defaultPrevented && inserted.length === 2)
+  env.dispatchKey('Escape')
+  env.ghost.flush()
+  check('Esc 撤销贡献，恢复内置提示', entries().length === 0 && env.cacheCalls.some((call) => call.method === 'dismiss'))
+  env.ghost.unmount()
+  check('卸载释放宿主组字守卫', guards === 0)
+}
+
+console.log('\n宿主共享设置与停用期间的旧请求')
+{
+  let state = { status: 'ready', value: { enabled: false } }
+  const listeners = new Set()
+  const form = {
+    getSnapshot: () => state,
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  const writes = []
+  const env = setup({ configForms: { get: (id) => id === 'next-prompt' ? form : undefined } })
+  const props = {
+    sessionId: 'settings', session: { running: false }, input: { draft: '', phase: 'plain' },
+    inputActions: { setDraft: (text) => writes.push(text) },
+  }
+  const change = (enabled, status = 'ready') => {
+    state = { status, value: { enabled } }
+    for (const listener of listeners) listener()
+    return env.ghost.flush()
+  }
+  env.ghost.render(props)
+  check('初始停用不注册按键或请求', env.keydownCount() === 0 && !env.cacheCalls.length && !env.fetchCalls.length)
+  change(false, 'unavailable')
+  check('宿主已不可用时忽略遗留的关闭值', env.keydownCount() === 1)
+  change(true)
+  env.ghost.render({ ...props, session: { running: true } })
+  env.ghost.render(props)
+  await settle()
+  check('重新启用后正常显示', env.findGhostNode(env.ghost.flush()) !== null)
+  let release
+  env.setFetchPlan(() => new Promise((resolve) => { release = resolve }))
+  env.dispatchKey('ArrowUp')
+  check('停用时撤下灰字并释放按键', env.findGhostNode(change(false)) === null && env.keydownCount() === 0)
+  change(true)
+  release({ json: async () => ({ ok: true, text: '旧请求' }) })
+  await settle()
+  check('重新启用不恢复停用前的待回填请求', writes.length === 0 && env.keydownCount() === 1)
+  env.ghost.unmount()
+  check('卸载只注销自己的订阅', listeners.size === 0)
 }
 
 console.log('\nHarness 原生内联建议（offerSuggestion）')
@@ -959,6 +1144,22 @@ console.log('\n按 ↑ 回填上一次发送的内容')
   await settle()
   check('等待期间开始输入则不覆盖', slow.drafted.length === 0, JSON.stringify(slow.drafted))
 
+  const editing = make()
+  editing.env.dispatchKey('ArrowUp')
+  editing.env.input.value = '尚未同步的输入'
+  await settle()
+  check('历史返回时 DOM 已改变则不覆盖', editing.drafted.length === 0)
+  const readOnly = make()
+  readOnly.env.dispatchKey('ArrowUp')
+  readOnly.env.input.readOnly = true
+  await settle()
+  check('等待历史期间切为只读不回填', readOnly.drafted.length === 0)
+  const revised = make({ input: { draftRev: 1 } })
+  revised.env.dispatchKey('ArrowUp')
+  revised.env.ghost.render({ ...revised.props, input: { draft: '', draftRev: 3, phase: 'plain' } })
+  await settle()
+  check('历史返回时草稿已修改又清空也不覆盖', revised.drafted.length === 0)
+
   // 等待期间切换了会话：不写到别的会话。
   let releaseSwitch
   const switching = make({ fetchPlan: () => new Promise((resolve) => { releaseSwitch = resolve }) })
@@ -1070,6 +1271,52 @@ console.log('\n按 ↑ 回填上一次发送的内容')
   multi.env.ghost.render({ ...multi.props, input: { draft: '第一行\n第二行', phase: 'idle' } })
   check('多行原文读不到光标时 ↑ 不拦截', !multi.env.dispatchKey('ArrowUp').defaultPrevented)
   sent[0] = '第三句'
+
+  // 官方 Lexical 以段落存放行，根 textContent 没有换行，draft 仍有。
+  const paragraphs = setup({ editable: true, primeTurn: false, fetchPlan: routed('甲\n乙') })
+  const drafts = []
+  const state = { draftRev: 0, draft: '', phase: 'plain' }
+  const paragraphProps = {
+    sessionId: 'paragraphs', session: { running: false }, input: state,
+    inputActions: {
+      captureInsertion: () => ({ draftRev: state.draftRev }),
+      setDraft(text) { drafts.push(text); state.draftRev++; state.draft = text },
+    },
+  }
+  paragraphs.ghost.render(paragraphProps)
+  paragraphs.dispatchKey('ArrowUp')
+  await settle()
+  paragraphs.input.textContent = '甲乙'
+  for (const text of ['甲', '乙']) paragraphs.input.appendChild(makeElement('p')).textContent = text
+  paragraphs.ghost.render(paragraphProps)
+  let caret = 1
+  paragraphs.windowStub.getSelection = () => ({
+    rangeCount: 1, isCollapsed: true, getRangeAt: () => ({ startContainer: paragraphs.input, startOffset: caret }),
+  })
+  paragraphs.documentStub.createRange = () => {
+    let text = ''
+    return {
+      selectNodeContents() {},
+      setEnd(node, end) { text = node.textContent.slice(0, end) },
+      setStart(node, start) { text = node.textContent.slice(start) },
+      toString: () => text,
+    }
+  }
+  check('段落中间保留光标移动', !paragraphs.dispatchKey('ArrowUp').defaultPrevented && !paragraphs.dispatchKey('ArrowDown').defaultPrevented)
+  caret = 0
+  paragraphs.setFetchPlan(async () => ({ json: async () => ({ code: 'END_OF_HISTORY' }) }))
+  check('段首允许向上翻阅', paragraphs.dispatchKey('ArrowUp').defaultPrevented)
+  await settle()
+  caret = 2
+  check('段尾可回到空草稿', paragraphs.dispatchKey('ArrowDown').defaultPrevented && drafts.at(-1) === '')
+
+  const same = make({ input: { draftRev: 1 } })
+  same.props.inputActions.captureInsertion = () => ({ draftRev: 2 })
+  same.env.dispatchKey('ArrowUp')
+  await settle()
+  same.env.input.value = same.drafted[0]
+  same.env.ghost.render({ ...same.props, input: { draft: same.drafted[0], draftRev: 4 } })
+  check('手动重新输入相同文字后不再清空', !same.env.dispatchKey('ArrowDown').defaultPrevented && same.drafted.length === 1)
 
   // claimed 时幽灵文本也隐藏。
   const claimed = setup()
@@ -1320,6 +1567,12 @@ console.log('\n切换会话后保留预填内容')
 {
   const base = { input: { draft: '', phase: 'idle' }, inputActions: { setDraft: () => {} } }
   const at = (id, running = false) => ({ ...base, sessionId: id, session: { sessionId: id, running } })
+
+  const switching = setup({ primeTurn: false })
+  switching.ghost.render({ ...at('a', true), sessionId: 'b' })
+  switching.ghost.render(at('b'))
+  await settle()
+  check('切换会话时旧快照不会触发新会话生成', switching.fetchCalls.length === 0)
 
   // 同一个组件实例切换 sessionId（a → b → a）。
   const env = setup()
@@ -1784,6 +2037,7 @@ console.log('\n插件页的配置表单')
   const valueField = (tree, field) => controlsOf(tree).find((node) => node.type === SettingsValueField && node.props.id === `dsh-next-prompt-${field}`)
   const switchOf = (tree, field) => controlsOf(tree).find((node) => node.props?.key === field)?.children?.[1]
   let tree = render()
+  view.replayEffects()
   check('表单外框是 SettingsForm', tree.type === SettingsForm && tree.props.state.available === true && tree.props.state.dirty === false)
   check('列出十个字段', controlsOf(tree).length === 10, String(controlsOf(tree).length))
   check('开关用 Switch 显示当前值', switchOf(tree, 'enabled')?.type === Switch && switchOf(tree, 'enabled').props.checked === true)
