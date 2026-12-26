@@ -51,6 +51,7 @@ function makeElement(tagName) {
     textContent: '',
     children: [],
     parentNode: null,
+    get parentElement() { return this.parentNode?.tagName ? this.parentNode : null },
     appendChild(child) {
       child.parentNode = element
       element.children.push(child)
@@ -269,8 +270,12 @@ function setup(options = {}) {
   /** options.manualFrames 为 true 时 rAF 回调排队，由 flushFrames() 手动执行。 */
   const frames = []
   let computedStyleCalls = 0
-  const windowStub = {
-    getComputedStyle: () => (computedStyleCalls += 1, {
+  let inputStyleCalls = 0
+  function getComputedStyle(element) {
+    computedStyleCalls += 1
+    if (element === documentStub) throw new TypeError('Document is not an Element')
+    if (element === input) inputStyleCalls += 1
+    return {
       fontFamily: 'sans-serif',
       fontSize: '14px',
       fontWeight: '400',
@@ -290,7 +295,11 @@ function setup(options = {}) {
       borderBottomWidth: '0px',
       borderLeftWidth: '0px',
       boxSizing: 'border-box',
-    }),
+      ...element.style,
+    }
+  }
+  const windowStub = {
+    getComputedStyle,
     requestAnimationFrame: (callback) => {
       if (options.manualFrames !== true) { callback(); return 1 }
       frames.push(callback)
@@ -362,7 +371,9 @@ function setup(options = {}) {
 
   /** 记录 ResizeObserver 观察过哪些元素，用于断言卡片也被观察。 */
   const observedTargets = []
+  let onResizeObserved
   class ResizeObserverStub {
+    constructor(callback) { onResizeObserved = callback }
     observe(target) { observedTargets.push(target) }
     disconnect() {}
   }
@@ -520,6 +531,7 @@ function setup(options = {}) {
     keydownCount: () => keydownListeners.size,
     /** 派发一次滚动 / 窗口尺寸变化。 */
     dispatchScroll() { for (const handler of [...scrollListeners]) handler() },
+    dispatchObservedResize() { onResizeObserved() },
     dispatchResize() { for (const handler of [...resizeListeners]) handler() },
     /** 执行排队中的 rAF 回调，返回执行了几个。 */
     flushFrames() {
@@ -528,6 +540,7 @@ function setup(options = {}) {
       return pending.length
     },
     computedStyleCalls: () => computedStyleCalls,
+    inputStyleCalls: () => inputStyleCalls,
   }
 }
 
@@ -618,6 +631,71 @@ console.log('\n候选生成与展示')
   check('幽灵文本内容是候选提示词', node?.children?.[0] === '请继续，并说明判断依据', JSON.stringify(node?.children))
   check('幽灵文本对无障碍隐藏', node?.props?.['aria-hidden'] === 'true')
   check('幽灵文本带定位标记', node?.props?.['data-dsh-next-prompt'] === 'ghost')
+}
+
+console.log('\n幽灵浮层对齐：fixed 定位的包含块')
+{
+  const env = setup({ editable: true })
+  const seat = makeElement('div')
+  const wrapper = makeElement('div')
+  env.documentStub.body.parentNode = env.documentStub
+  env.documentStub.body.appendChild(seat)
+  seat.appendChild(wrapper)
+  wrapper.appendChild(env.card)
+  wrapper.getBoundingClientRect = () => ({ left: 110, top: 350, width: 680, height: 150 })
+  seat.getBoundingClientRect = () => ({ left: 100, top: 340, width: 700, height: 200 })
+  env.input.getBoundingClientRect = () => ({ left: 130, top: 370, width: 600, height: 80 })
+  const props = {
+    sessionId: 'session-cb',
+    input: { draft: '', phase: 'idle' },
+    inputActions: { setDraft: () => {} },
+    session: { sessionId: 'session-cb', running: false, turnEnds: [{ endSeq: 1 }] },
+  }
+  env.ghost.render(props)
+  await settle()
+  const ghost = env.findGhostNode(env.ghost.render(props)).props.ref.current
+  const { style } = ghost
+  check('无定位祖先时按视口定位', style.left === '130px' && style.top === '370px')
+  const beforeScroll = env.computedStyleCalls()
+  env.dispatchScroll()
+  check('回退到视口时滚动不重扫样式', env.computedStyleCalls() === beforeScroll)
+
+  wrapper.style.willChange = 'opacity'
+  seat.style.willChange = 'transform'
+  env.dispatchResize()
+  check('窗口变化后识别 DSH 0.2.2 的 seat，跳过内层 opacity', style.left === '30px' && style.top === '30px')
+  seat.style.borderLeftWidth = '3px'
+  seat.style.borderTopWidth = '5px'
+  env.dispatchResize()
+  check('窗口变化后重读边框，按 padding box 对齐', style.left === '27px' && style.top === '25px')
+
+  wrapper.style.willChange = 'opacity, transform'
+  env.dispatchObservedResize()
+  check('卡片重排后选中含多个 will-change 值的最近祖先', style.left === '20px' && style.top === '20px')
+  wrapper.style.willChange = 'opacity'
+  seat.style.willChange = 'auto'
+  seat.style.transform = 'matrix(1.25, 0, 0, 2, 0, 0)'
+  seat.style.width = '700.25px'
+  seat.style.height = '200.25px'
+  seat.offsetWidth = 700
+  seat.offsetHeight = 200
+  seat.getBoundingClientRect = () => ({ left: 105, top: 330, width: 875.3125, height: 400.5 })
+  env.dispatchObservedResize()
+  check('缩放前的坐标扣除边框', style.left === '17px' && style.top === '15px')
+  check('尺寸和高度上限随缩放还原', style.width === '480px' && style.height === '40px' && style.maxHeight === '40px')
+
+  const beforeMove = env.computedStyleCalls()
+  seat.offsetWidth = 720
+  seat.offsetHeight = 210
+  seat.getBoundingClientRect = () => ({ left: 100, top: 320, width: 900, height: 420 })
+  seat.scrollLeft = 2
+  seat.scrollTop = 7
+  env.dispatchScroll()
+  check('滚动重读祖先位置和滚动量', style.left === '23px' && style.top === '27px')
+  check('滚动不重扫定位祖先', env.computedStyleCalls() === beforeMove)
+  seat.style.transform = 'none'
+  env.dispatchResize()
+  check('不再有定位祖先时恢复视口坐标和尺寸', style.left === '130px' && style.top === '370px' && style.width === '600px')
 }
 
 console.log('\n通过 ctx.get 取 slots（与 dsh-prompt-for-me 一致）')
@@ -1383,6 +1461,7 @@ console.log('\n滚动与尺寸变化按帧合并')
   env.ghost.render(props)
   env.flushFrames()
   const before = env.computedStyleCalls()
+  const inputBefore = env.inputStyleCalls()
   check('显示时已对齐过浮层', before > 0, String(before))
 
   for (let index = 0; index < 10; index += 1) env.dispatchScroll()
@@ -1393,7 +1472,7 @@ console.log('\n滚动与尺寸变化按帧合并')
   env.dispatchResize()
   env.dispatchScroll()
   check('滚动和尺寸变化也合并成一帧', env.flushFrames() === 1)
-  check('同一帧里有尺寸变化时重新读样式', env.computedStyleCalls() === before + 1, `${before} → ${env.computedStyleCalls()}`)
+  check('同一帧里有尺寸变化时只重新读一次输入框样式', env.inputStyleCalls() === inputBefore + 1)
 }
 
 console.log('\ncontentEditable 输入框（真实 DSH 形态）')
